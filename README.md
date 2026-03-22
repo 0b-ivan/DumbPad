@@ -91,8 +91,11 @@ services:
     environment:
       # The title shown in the web interface
       SITE_TITLE: ${DUMBPAD_SITE_TITLE:-DumbPad}
-      # Optional PIN protection (leave empty to disable)
+      # Optional single shared PIN protection (leave empty to disable)
       DUMBPAD_PIN: ${DUMBPAD_PIN:-}
+      # Optional multi-user PIN auth (JSON map of username -> pin)
+      # If set, DUMBPAD_PIN is ignored and each user gets an isolated note space.
+      # DUMBPAD_USERS: ${DUMBPAD_USERS:-{"alice":"1234","bob":"5678"}}
       # The base URL for the application
       BASE_URL: ${DUMBPAD_BASE_URL:-http://localhost:3000} # Use ALLOWED_ORIGINS below to restrict cors to specific origins
       # (OPTIONAL)
@@ -133,7 +136,8 @@ npm install
 
 ```bash
 PORT=3000                  # Port to run the server on
-DUMBPAD_PIN=1234          # Optional PIN protection
+DUMBPAD_PIN=1234          # Optional single shared PIN
+# DUMBPAD_USERS={"alice":"1234","bob":"5678"}  # Optional multi-user PIN mode
 SITE_TITLE=DumbPad        # Custom site title
 BASE_URL=http://localhost:3000  # Base URL for the application
 ```
@@ -257,6 +261,7 @@ Running containers as non-root users is a security best practice that:
 - 📝 Auto-saving notes
 - 🌓 Dark/Light mode support
 - 🔒 Optional PIN protection
+- 👤 Multi-user PIN auth with isolated per-user note spaces
 - 📱 Mobile-friendly interface / PWA Support
 - 🗂️ Multiple notepads
 - 📄 Enhanced Markdown Formatting with GitHub-style alerts and extended tables
@@ -283,7 +288,8 @@ Running containers as non-root users is a security best practice that:
 | ----------------------- | ------------------------------------------------------------ | --------------------- | -------- |
 | PORT                    | Server port                                                  | 3000                  | No       |
 | BASE_URL                | Base URL for the application                                 | http://localhost:PORT | Yes      |
-| DUMBPAD_PIN             | PIN protection (4-10 digits)                                 | None                  | No       |
+| DUMBPAD_PIN             | Single shared PIN protection (4-10 digits)                   | None                  | No       |
+| DUMBPAD_USERS           | Multi-user PIN auth JSON (`{"alice":"1234"}`), isolated spaces (all PINs same length) | None                  | No       |
 | SITE_TITLE              | Site title displayed in header                               | DumbPad               | No       |
 | NODE_ENV                | Node environment mode (development or production)            | production            | No       |
 | ALLOWED_ORIGINS         | Allowed CORS origins (`*` for all or comma-separated list)   | \*                    | No       |

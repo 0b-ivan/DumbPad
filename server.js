@@ -26,12 +26,12 @@ const HIGHLIGHT_LANGUAGES = process.env.HIGHLIGHT_LANGUAGES
 const app = express();
 const PORT = process.env.PORT || 3000;
 const NODE_ENV = process.env.NODE_ENV || 'development'
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_ROOT = path.join(__dirname, 'data');
 const PUBLIC_DIR = path.join(__dirname, "public");
 const ASSETS_DIR = path.join(PUBLIC_DIR, "Assets");
-const NOTEPADS_FILE = path.join(DATA_DIR, 'notepads.json');
 const SITE_TITLE = process.env.SITE_TITLE || 'DumbPad';
 const PIN = process.env.DUMBPAD_PIN;
+const USERS_JSON = process.env.DUMBPAD_USERS;
 const COOKIE_NAME = 'dumbpad_auth';
 const COOKIE_MAX_AGE = process.env.COOKIE_MAX_AGE || 24; // default 24 in hours
 const cookieMaxAge = COOKIE_MAX_AGE * 60 * 60 * 1000; // in hours
@@ -41,10 +41,139 @@ const PAGE_HISTORY_COOKIE_AGE = process.env.PAGE_HISTORY_COOKIE_AGE || 365; // d
 const pageHistoryCookieAge = PAGE_HISTORY_COOKIE_AGE * 24 * 60 * 60 * 1000;
 const MAX_FILENAME_COLLISION_ATTEMPTS = 100; // Maximum attempts to resolve filename collisions
 
-let notepads_cache = {
-    notepads: [],
-    index: null,
-};
+const notepadsCacheBySpace = new Map();
+const sessions = new Map();
+
+function parseUsersFromEnv() {
+    if (!USERS_JSON) {
+        return new Map();
+    }
+
+    try {
+        const parsed = JSON.parse(USERS_JSON);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            console.warn('DUMBPAD_USERS must be a JSON object (e.g. {"alice":"1234"})');
+            return new Map();
+        }
+
+        const users = new Map();
+        for (const [rawUsername, rawPin] of Object.entries(parsed)) {
+            const username = String(rawUsername || '').trim();
+            const pin = String(rawPin || '').trim();
+
+            if (!username || !isValidPin(pin)) {
+                console.warn(`Skipping invalid user entry in DUMBPAD_USERS: ${rawUsername}`);
+                continue;
+            }
+
+            users.set(username, pin);
+        }
+
+        return users;
+    } catch (error) {
+        console.warn('Failed to parse DUMBPAD_USERS JSON. Falling back to single PIN mode.', error.message);
+        return new Map();
+    }
+}
+
+const configuredUsers = parseUsersFromEnv();
+const MULTI_USER_MODE = configuredUsers.size > 0;
+const AUTH_ENABLED = MULTI_USER_MODE || !!PIN;
+
+let multiUserPinLength = 0;
+if (MULTI_USER_MODE) {
+    const pinLengths = new Set(Array.from(configuredUsers.values()).map(p => p.length));
+    if (pinLengths.size > 1) {
+        throw new Error('All pins in DUMBPAD_USERS must have the same length for PIN input UI compatibility.');
+    }
+
+    multiUserPinLength = Array.from(pinLengths)[0] || 0;
+    console.log(`Multi-user mode enabled (${configuredUsers.size} users).`);
+}
+
+if (MULTI_USER_MODE && PIN) {
+    console.warn('DUMBPAD_PIN is ignored because DUMBPAD_USERS is configured.');
+}
+
+function getUserSpaceId(username) {
+    return sanitizeFilename(String(username || '').trim().toLowerCase()) || 'default';
+}
+
+function getUserDataDir(spaceId) {
+    if (MULTI_USER_MODE) {
+        return path.join(DATA_ROOT, 'users', spaceId);
+    }
+    return DATA_ROOT;
+}
+
+function getNotepadsFilePath(userDataDir) {
+    return path.join(userDataDir, 'notepads.json');
+}
+
+function getPageHistoryCookieName(spaceId) {
+    return `${PAGE_HISTORY_COOKIE}_${spaceId}`;
+}
+
+function getDefaultAuthContext() {
+    return {
+        username: 'default',
+        spaceId: getUserSpaceId('default'),
+    };
+}
+
+function createSession(username, spaceId) {
+    const token = crypto.randomBytes(32).toString('hex');
+    const expiresAt = Date.now() + cookieMaxAge;
+    sessions.set(token, { username, spaceId, expiresAt });
+    return token;
+}
+
+function getSessionByToken(token) {
+    if (!token) {
+        return null;
+    }
+
+    const session = sessions.get(token);
+    if (!session) {
+        return null;
+    }
+
+    if (Date.now() > session.expiresAt) {
+        sessions.delete(token);
+        return null;
+    }
+
+    return session;
+}
+
+function parseCookieHeader(cookieHeader = '') {
+    return cookieHeader.split(';').reduce((acc, pair) => {
+        const [name, ...rest] = pair.split('=');
+        if (!name) {
+            return acc;
+        }
+
+        acc[name.trim()] = decodeURIComponent(rest.join('=').trim());
+        return acc;
+    }, {});
+}
+
+function getAuthContextFromRequest(req) {
+    if (!AUTH_ENABLED) {
+        return getDefaultAuthContext();
+    }
+
+    const token = req.cookies[COOKIE_NAME];
+    const session = getSessionByToken(token);
+    if (!session) {
+        return null;
+    }
+
+    return {
+        username: session.username,
+        spaceId: session.spaceId,
+    };
+}
 const packageJson = require('./package.json');
 const VERSION = packageJson.version || '1.0.0';
 
@@ -222,16 +351,73 @@ const wss = new WebSocket.Server({ server, verifyClient: (info, done) => {
     }
 }});
 
-// Store all active connections with their user IDs
+// Store all active websocket connections.
+// Key: connectionId, Value: { ws, userId, notepadId, spaceId, username }
 const clients = new Map();
 
 // Store operations history for each notepad
 const operationsHistory = new Map();
 
+function getOperationHistoryKey(spaceId, notepadId) {
+    return `${spaceId}:${notepadId}`;
+}
+
+function countClientsInSpace(spaceId) {
+    let count = 0;
+    clients.forEach(client => {
+        if (client.spaceId === spaceId && client.ws.readyState === WebSocket.OPEN) {
+            count++;
+        }
+    });
+    return count;
+}
+
+function broadcastToSpace({ senderConnectionId, spaceId, notepadId = null, payload }) {
+    clients.forEach((client, connectionId) => {
+        if (connectionId === senderConnectionId) {
+            return;
+        }
+
+        if (client.ws.readyState !== WebSocket.OPEN) {
+            return;
+        }
+
+        if (client.spaceId !== spaceId) {
+            return;
+        }
+
+        if (notepadId && client.notepadId !== notepadId) {
+            return;
+        }
+
+        client.ws.send(JSON.stringify(payload));
+    });
+}
+
 // WebSocket connection handling
-wss.on('connection', (ws) => {
+wss.on('connection', (ws, req) => {
     console.log('New WebSocket connection established');
+    const connectionId = crypto.randomUUID();
     let userId = null;
+    let notepadId = null;
+
+    const cookies = parseCookieHeader(req.headers.cookie || '');
+    const session = getSessionByToken(cookies[COOKIE_NAME]);
+    const authContext = session || getDefaultAuthContext();
+
+    if (AUTH_ENABLED && !session) {
+        console.warn('Rejected unauthenticated websocket connection');
+        ws.close(1008, 'Unauthorized');
+        return;
+    }
+
+    clients.set(connectionId, {
+        ws,
+        userId: null,
+        notepadId: null,
+        spaceId: authContext.spaceId,
+        username: authContext.username,
+    });
 
     // Handle incoming messages
     ws.on('message', (message) => {
@@ -242,34 +428,50 @@ wss.on('connection', (ws) => {
             // Store userId when first received
             if (data.userId && !userId) {
                 userId = data.userId;
-                clients.set(userId, ws);
+                notepadId = data.notepadId || null;
+                const existingClient = clients.get(connectionId);
+                clients.set(connectionId, {
+                    ...existingClient,
+                    userId,
+                    notepadId,
+                });
                 console.log('User connected:', userId);
                 
-                if (clients.size > 1) {
+                if (countClientsInSpace(authContext.spaceId) > 1) {
                     console.log('Notifying other clients about new user:', userId);
-                    clients.forEach((client, clientId) => {
-                        if (client.readyState === WebSocket.OPEN) { 
-                            client.send(JSON.stringify({
-                                type: 'user_connected',
-                                userId: userId,
-                                notepadId: data.notepadId,
-                                count: clients.size
-                            }));
+                    broadcastToSpace({
+                        senderConnectionId: connectionId,
+                        spaceId: authContext.spaceId,
+                        payload: {
+                            type: 'user_connected',
+                            userId,
+                            notepadId: data.notepadId,
+                            count: countClientsInSpace(authContext.spaceId)
                         }
-                    })
+                    });
                 }
+            }
+
+            if (data.notepadId) {
+                const currentClient = clients.get(connectionId);
+                clients.set(connectionId, {
+                    ...currentClient,
+                    notepadId: data.notepadId,
+                });
+                notepadId = data.notepadId;
             }
 
             // Handle different message types
             if (data.type === 'operation' && data.notepadId) {
                 console.log('Operation received from user:', userId);
                 // Store operation in history
-                if (!operationsHistory.has(data.notepadId)) {
-                    operationsHistory.set(data.notepadId, []);
+                const historyKey = getOperationHistoryKey(authContext.spaceId, data.notepadId);
+                if (!operationsHistory.has(historyKey)) {
+                    operationsHistory.set(historyKey, []);
                 }
                 
                 // Add server version to operation
-                const history = operationsHistory.get(data.notepadId);
+                const history = operationsHistory.get(historyKey);
                 const serverVersion = history.length;
                 const operation = {
                     ...data.operation,
@@ -290,52 +492,52 @@ wss.on('connection', (ws) => {
                 }));
 
                 // Broadcast to other clients
-                clients.forEach((client, clientId) => {
-                    if (client !== ws && client.readyState === WebSocket.OPEN) {
-                        console.log('Broadcasting operation to user:', clientId);
-                        client.send(JSON.stringify({
-                            type: 'operation',
-                            operation,
-                            notepadId: data.notepadId,
-                            userId: data.userId
-                        }));
+                broadcastToSpace({
+                    senderConnectionId: connectionId,
+                    spaceId: authContext.spaceId,
+                    notepadId: data.notepadId,
+                    payload: {
+                        type: 'operation',
+                        operation,
+                        notepadId: data.notepadId,
+                        userId: data.userId
                     }
                 });
             }
             else if (data.type === 'cursor' && data.notepadId) {
                 console.log('Cursor update from user:', userId, 'position:', data.position);
                 // Broadcast cursor updates
-                clients.forEach((client, clientId) => {
-                    if (client !== ws && client.readyState === WebSocket.OPEN) {
-                        console.log('Broadcasting cursor update to user:', clientId);
-                        client.send(JSON.stringify({
-                            type: 'cursor',
-                            userId: data.userId,
-                            color: data.color,
-                            position: data.position,
-                            notepadId: data.notepadId
-                        }));
+                broadcastToSpace({
+                    senderConnectionId: connectionId,
+                    spaceId: authContext.spaceId,
+                    notepadId: data.notepadId,
+                    payload: {
+                        type: 'cursor',
+                        userId: data.userId,
+                        color: data.color,
+                        position: data.position,
+                        notepadId: data.notepadId
                     }
                 });
             }
             else if (data.type === 'notepad_rename') {
                 console.log('Notepad rename from user:', userId, 'notepad:', data.notepadId);
-                // Broadcast rename to all clients
-                clients.forEach((client, clientId) => {
-                    if (client !== ws && client.readyState === WebSocket.OPEN) {
-                        console.log('Broadcasting notepad rename to user:', clientId);
-                        client.send(JSON.stringify({
-                            type: 'notepad_rename',
-                            notepadId: data.notepadId,
-                            newName: data.newName
-                        }));
+                // Broadcast rename to clients in the same space.
+                broadcastToSpace({
+                    senderConnectionId: connectionId,
+                    spaceId: authContext.spaceId,
+                    payload: {
+                        type: 'notepad_rename',
+                        notepadId: data.notepadId,
+                        newName: data.newName
                     }
                 });
             }
             else if (data.type === 'sync_request') {
                 console.log('Sync request from user:', userId);
                 // Send operation history for catch-up
-                const history = operationsHistory.get(data.notepadId) || [];
+                const historyKey = getOperationHistoryKey(authContext.spaceId, data.notepadId);
+                const history = operationsHistory.get(historyKey) || [];
                 ws.send(JSON.stringify({
                     type: 'sync_response',
                     operations: history,
@@ -345,10 +547,10 @@ wss.on('connection', (ws) => {
             else {
                 // Broadcast other types of messages
                 console.log('Broadcasting other message type:', data.type);
-                clients.forEach((client, clientId) => {
-                    if (client !== ws && client.readyState === WebSocket.OPEN) {
-                        client.send(JSON.stringify(data));
-                    }
+                broadcastToSpace({
+                    senderConnectionId: connectionId,
+                    spaceId: authContext.spaceId,
+                    payload: data
                 });
             }
         } catch (error) {
@@ -360,17 +562,19 @@ wss.on('connection', (ws) => {
     ws.on('close', () => {
         if (userId) {
             console.log('User disconnected:', userId);
-            clients.delete(userId);
+            clients.delete(connectionId);
             // Notify other clients about disconnection
-            clients.forEach((client) => {
-                if (client.readyState === WebSocket.OPEN) {
-                    client.send(JSON.stringify({
-                        type: 'user_disconnected',
-                        userId: userId,
-                        count: clients.size
-                    }));
+            broadcastToSpace({
+                senderConnectionId: connectionId,
+                spaceId: authContext.spaceId,
+                payload: {
+                    type: 'user_disconnected',
+                    userId,
+                    count: countClientsInSpace(authContext.spaceId)
                 }
             });
+        } else {
+            clients.delete(connectionId);
         }
     });
 });
@@ -419,6 +623,16 @@ setInterval(() => {
     }
 }, 60000); // Clean up every minute
 
+// Cleanup expired auth sessions periodically.
+setInterval(() => {
+    const now = Date.now();
+    for (const [token, session] of sessions.entries()) {
+        if (session.expiresAt <= now) {
+            sessions.delete(token);
+        }
+    }
+}, 60000);
+
 // Validate PIN format
 function isValidPin(pin) {
     return typeof pin === 'string' && /^\d{4,10}$/.test(pin);
@@ -438,19 +652,10 @@ function secureCompare(a, b) {
     }
 }
 
-// Main app route with PIN & CORS check
+// Main app route with auth & CORS check
 app.get('/', originValidationMiddleware, (req, res) => {
-    const pin = process.env.DUMBPAD_PIN;
-    
-    // Skip PIN if not configured
-    if (!pin || !isValidPin(pin)) {
-        return res.sendFile(path.join(__dirname, 'public', 'index.html'));
-    }
-
-    // Check PIN cookie
-    const authCookie = req.cookies[COOKIE_NAME];
-    if (!authCookie || !secureCompare(authCookie, pin)) {
-        // Preserve the original URL with query parameters
+    const authContext = getAuthContextFromRequest(req);
+    if (AUTH_ENABLED && !authContext) {
         const originalUrl = req.originalUrl;
         const redirectParam = encodeURIComponent(originalUrl);
         return res.redirect(`/login?redirect=${redirectParam}`);
@@ -499,9 +704,8 @@ function isValidRedirectUrl(url) {
 
 // Login page route
 app.get('/login', (req, res) => {
-    // If no PIN is required or user is already authenticated, redirect to main app
-    const pin = process.env.DUMBPAD_PIN;
-    if (!pin || !isValidPin(pin) || (req.cookies[COOKIE_NAME] && secureCompare(req.cookies[COOKIE_NAME], pin))) {
+    const authContext = getAuthContextFromRequest(req);
+    if (!AUTH_ENABLED || authContext) {
         // If user is already authenticated, redirect to the original URL if provided
         const redirectParam = req.query.redirect;
         if (redirectParam) {
@@ -521,10 +725,10 @@ app.get('/login', (req, res) => {
 
 // Pin verification endpoint
 app.post('/api/verify-pin', (req, res) => {
-    const { pin } = req.body;
-    
-    // If no PIN is set in env, always return success
-    if (!PIN) {
+    const submittedPin = String(req.body.pin || '').trim();
+    const submittedUsername = String(req.body.username || '').trim();
+
+    if (!AUTH_ENABLED) {
         return res.json({ success: true });
     }
 
@@ -546,38 +750,52 @@ app.post('/api/verify-pin', (req, res) => {
         });
     }
 
-    // Validate PIN format
-    if (!isValidPin(pin)) {
+    if (!isValidPin(submittedPin)) {
         recordAttempt(ip);
         return res.status(400).json({ success: false, error: 'Invalid PIN format' });
     }
 
-    // Verify the PIN using constant-time comparison
-    if (pin && secureCompare(pin, PIN)) {
-        // Reset attempts on successful login
-        resetAttempts(ip);
+    let authenticatedUser = null;
+    let expectedPin = null;
 
-        // Set secure HTTP-only cookie
-        res.cookie(COOKIE_NAME, pin, {
-            httpOnly: true,
-            secure: req.secure || (BASE_URL.startsWith("https") && NODE_ENV === 'production'),
-            sameSite: 'strict',
-            maxAge: cookieMaxAge
-        });
-        res.json({ success: true });
+    if (MULTI_USER_MODE) {
+        if (!submittedUsername || !configuredUsers.has(submittedUsername)) {
+            recordAttempt(ip);
+            return res.status(401).json({ success: false, error: 'Invalid username or PIN' });
+        }
+
+        authenticatedUser = submittedUsername;
+        expectedPin = configuredUsers.get(submittedUsername);
     } else {
-        // Record failed attempt
+        authenticatedUser = 'default';
+        expectedPin = PIN;
+    }
+
+    if (!expectedPin || !secureCompare(submittedPin, expectedPin)) {
         recordAttempt(ip);
-        
         const attempts = loginAttempts.get(ip);
         const attemptsLeft = MAX_ATTEMPTS - attempts.count;
-        
+
         res.status(401).json({ 
             success: false, 
             error: 'Invalid PIN',
             attemptsLeft: Math.max(0, attemptsLeft)
         });
+        return;
     }
+
+    resetAttempts(ip);
+    const spaceId = getUserSpaceId(authenticatedUser);
+    const token = createSession(authenticatedUser, spaceId);
+
+    res.cookie(COOKIE_NAME, token, {
+        httpOnly: true,
+        secure: req.secure || (BASE_URL.startsWith("https") && NODE_ENV === 'production'),
+        sameSite: 'strict',
+        maxAge: cookieMaxAge
+    });
+
+    res.json({ success: true });
 });
 
 // Check if PIN is required
@@ -591,8 +809,9 @@ app.get('/api/pin-required', (req, res) => {
     }
     
     res.json({ 
-        required: !!PIN && isValidPin(PIN),
-        length: PIN ? PIN.length : 0,
+        required: AUTH_ENABLED && (MULTI_USER_MODE || isValidPin(PIN)),
+        length: MULTI_USER_MODE ? multiUserPinLength : (PIN ? PIN.length : 0),
+        usernameRequired: MULTI_USER_MODE,
         locked: ip ? isLockedOut(ip) : true
     });
 });
@@ -607,38 +826,38 @@ app.get('/api/config', (req, res) => {
     });
 });
 
-// Pin protection middleware
-const requirePin = (req, res, next) => {
-    if (!PIN || !isValidPin(PIN)) {
-        return next();
-    }
-
-    const authCookie = req.cookies[COOKIE_NAME];
-    if (!authCookie || !secureCompare(authCookie, PIN)) {
+// Auth protection middleware
+const requireAuth = (req, res, next) => {
+    const authContext = getAuthContextFromRequest(req);
+    if (AUTH_ENABLED && !authContext) {
         return res.status(401).json({ error: 'Unauthorized' });
     }
+
+    req.authUser = authContext || getDefaultAuthContext();
     next();
 };
 
-// Apply pin protection to all /api routes except pin verification
+// Apply auth protection to all /api routes except auth/config routes
 app.use('/api', (req, res, next) => {
     if (req.path === '/verify-pin' || req.path === '/pin-required' || req.path === '/config') {
         return next();
     }
-    requirePin(req, res, next);
+    requireAuth(req, res, next);
 });
 
 // Ensure data directory exists
-async function ensureDataDir() {
+async function ensureDataDir(userDataDir) {
+    const notepadsFile = getNotepadsFilePath(userDataDir);
+
     try {
         // Create data directory if it doesn't exist
-        await fs.mkdir(DATA_DIR, { recursive: true });
+        await fs.mkdir(userDataDir, { recursive: true });
         
         // Create notepads.json if it doesn't exist
         try {
-            await fs.access(NOTEPADS_FILE);
+            await fs.access(notepadsFile);
             // If file exists, validate its structure
-            const content = await fs.readFile(NOTEPADS_FILE, 'utf8');
+            const content = await fs.readFile(notepadsFile, 'utf8');
             try {
                 const data = JSON.parse(content);
                 if (!data.notepads || !Array.isArray(data.notepads)) {
@@ -646,36 +865,37 @@ async function ensureDataDir() {
                 }
             } catch (err) {
                 console.error('Invalid notepads.json, recreating:', err);
-                await fs.writeFile(NOTEPADS_FILE, JSON.stringify({
+                await fs.writeFile(notepadsFile, JSON.stringify({
                     notepads: [{ id: 'default', name: 'Default Notepad' }]
                 }, null, 2));
             }
         } catch (err) {
             // File doesn't exist or can't be accessed, create it
             console.log('Creating new notepads.json');
-            await fs.writeFile(NOTEPADS_FILE, JSON.stringify({
+            await fs.writeFile(notepadsFile, JSON.stringify({
                 notepads: [{ id: 'default', name: 'Default Notepad' }]
             }, null, 2));
         }
 
         // Ensure default notepad file exists
-        await migrateDefaultNotepad(DATA_DIR);
+        await migrateDefaultNotepad(userDataDir);
     } catch (err) {
         console.error('Error initializing data directory:', err);
         throw err;
     }
 }
 
-async function loadNotepadsList() {
-    const notepadsList = await getNotepadsFromDir();
+async function loadNotepadsList(userDataDir) {
+    const notepadsList = await getNotepadsFromDir(userDataDir);
     return notepadsList || [];
 }
 
-async function getNotepadsFromDir() {
-    await ensureDataDir();
+async function getNotepadsFromDir(userDataDir) {
+    const notepadsFile = getNotepadsFilePath(userDataDir);
+    await ensureDataDir(userDataDir);
     let notepadsData = { notepads: [] };
     try {
-        const fileContent = await fs.readFile(NOTEPADS_FILE, 'utf8');
+        const fileContent = await fs.readFile(notepadsFile, 'utf8');
         notepadsData = JSON.parse(fileContent);
     } catch (readError) {
         // If notepads.json doesn't exist or is invalid, start with an empty array
@@ -686,7 +906,7 @@ async function getNotepadsFromDir() {
 
     const notepads = notepadsData.notepads || [];
 
-    const dataFiles = await fs.readdir(DATA_DIR);
+    const dataFiles = await fs.readdir(userDataDir);
     const txtFiles = dataFiles
         .filter(file => file.endsWith('.txt'))
         .map(file => path.parse(file).name); // Extract filename without extension
@@ -711,7 +931,7 @@ async function getNotepadsFromDir() {
 
     if (newNotepads.length > 0) {
         notepadsData.notepads = [...notepads, ...newNotepads];
-        await fs.writeFile(NOTEPADS_FILE, JSON.stringify(notepadsData, null, 2), 'utf8');
+        await fs.writeFile(notepadsFile, JSON.stringify(notepadsData, null, 2), 'utf8');
         console.log(`Added new notepads: ${newNotepads.map(n => n.id).join(', ')}`);
     }
 
@@ -720,14 +940,16 @@ async function getNotepadsFromDir() {
 
 /* Notepad Search Functionality */
 // Load and index text files
-async function indexNotepads() {
-    console.log("Indexing notepads...");
-    notepads_cache.notepads = await loadNotepadsList();
+async function indexNotepads(spaceId, userDataDir) {
+    console.log(`Indexing notepads for space ${spaceId}...`);
+    const cache = {
+        notepads: await loadNotepadsList(userDataDir),
+        index: null,
+    };
 
-    let items = await Promise.all(notepads_cache.notepads.map(async (notepad) => {
+    const items = await Promise.all(cache.notepads.map(async (notepad) => {
         let content = "";
-        // console.log("id: ", notepad.id, "name:", notepad.name);
-        let filePath = await getNotepadFilePath(notepad, DATA_DIR);
+        const filePath = await getNotepadFilePath(notepad, userDataDir);
         try {
             await fs.access(filePath); // Ensure file exists
             content = await fs.readFile(filePath, 'utf8');
@@ -738,7 +960,7 @@ async function indexNotepads() {
         return { id: notepad.id, name: notepad.name, content };
     }));
     
-    notepads_cache.index = new Fuse(items, { 
+    cache.index = new Fuse(items, { 
         keys: ["name", "content"], 
         threshold: 0.38,        // lower thresholds mean stricter matching
         minMatchCharLength: 3,  // Ensures partial words can be matched
@@ -747,8 +969,8 @@ async function indexNotepads() {
         includeMatches: true
     });
 
-    // console.log(notepads_cache); // uncomment to debug
-    console.log("Indexing complete. Notepads indexed:", notepads_cache.notepads.length);
+    notepadsCacheBySpace.set(spaceId, cache);
+    console.log('Indexing complete. Notepads indexed:', cache.notepads.length);
 }
 
 // Helper function to generate unique notepad name
@@ -767,10 +989,14 @@ function generateUniqueName(desiredName, existingNotepads) {
 }
 
 // Search function using cache
-function searchNotepads(query) {
-    if (!notepads_cache.index) indexNotepads();
+async function searchNotepads(spaceId, userDataDir, query) {
+    let cache = notepadsCacheBySpace.get(spaceId);
+    if (!cache || !cache.index) {
+        await indexNotepads(spaceId, userDataDir);
+        cache = notepadsCacheBySpace.get(spaceId);
+    }
     
-    const results = notepads_cache.index.search(query).map(({ item }) => {
+    const results = cache.index.search(query).map(({ item }) => {
         const isFilenameMatch = item.name.toLowerCase().includes(query.toLowerCase());
         let truncatedContent = item.content;
         
@@ -821,29 +1047,49 @@ function searchNotepads(query) {
     return results;
 }
 
-// Watch for changes in notepads.json or .txt files
-fs.watch(DATA_DIR, (eventType, filename) => {
-    if (filename.endsWith(".txt")) indexNotepads();
-});
-fs.watch(NOTEPADS_FILE, () => indexNotepads());
+async function initializeSpace(spaceId) {
+    const userDataDir = getUserDataDir(spaceId);
+    await ensureDataDir(userDataDir);
 
-// Migrate existing ID-based files to name-based files
+    const notepads = await loadNotepadsList(userDataDir);
+    await migrateAllNotepadsToNameBasedFiles(notepads, userDataDir);
+    await indexNotepads(spaceId, userDataDir);
+}
+
+// Initialize the default shared space on startup for backwards compatibility.
 (async () => {
-    console.log('Checking for notepad files to migrate...');
-    const notepads = await loadNotepadsList();
-    await migrateAllNotepadsToNameBasedFiles(notepads, DATA_DIR);
-    
-    // Initial indexing after migration is complete
-    indexNotepads();
+    try {
+        await initializeSpace(getDefaultAuthContext().spaceId);
+    } catch (error) {
+        console.error('Error during initial space setup:', error);
+    }
 })();
+
+async function getSpaceContext(req) {
+    const authUser = req.authUser || getDefaultAuthContext();
+    const userDataDir = getUserDataDir(authUser.spaceId);
+
+    await ensureDataDir(userDataDir);
+    if (!notepadsCacheBySpace.has(authUser.spaceId)) {
+        await initializeSpace(authUser.spaceId);
+    }
+
+    return {
+        username: authUser.username,
+        spaceId: authUser.spaceId,
+        userDataDir,
+        notepadsFile: getNotepadsFilePath(userDataDir),
+        pageHistoryCookieName: getPageHistoryCookieName(authUser.spaceId),
+    };
+}
 
 /* API Endpoints */
 // Get list of notepads
 app.get('/api/notepads', async (req, res) => {
     try {
-        const notepadsList = await loadNotepadsList();
-        // Return the existing cookie value along with notes
-        const note_history = req.cookies.dumbpad_page_history || 'default';
+        const { userDataDir, pageHistoryCookieName } = await getSpaceContext(req);
+        const notepadsList = await loadNotepadsList(userDataDir);
+        const note_history = req.cookies[pageHistoryCookieName] || 'default';
         res.json({'notepads_list': notepadsList, 'note_history': note_history});
     } catch (err) {
         res.status(500).json({ error: 'Error reading notepads list' });
@@ -853,7 +1099,8 @@ app.get('/api/notepads', async (req, res) => {
 // Create new notepad
 app.post('/api/notepads', async (req, res) => {
     try {
-        const data = JSON.parse(await fs.readFile(NOTEPADS_FILE, 'utf8'));
+        const { spaceId, userDataDir, notepadsFile, pageHistoryCookieName } = await getSpaceContext(req);
+        const data = JSON.parse(await fs.readFile(notepadsFile, 'utf8'));
         const id = Date.now().toString();
         const desiredName = `Notepad ${data.notepads.length + 1}`;
         const uniqueName = generateUniqueName(desiredName, data.notepads);
@@ -865,21 +1112,21 @@ app.post('/api/notepads', async (req, res) => {
         data.notepads.push(newNotepad);
 
         // Set new notes as the current page in cookies.
-        res.cookie(PAGE_HISTORY_COOKIE, id, {
+        res.cookie(pageHistoryCookieName, id, {
             httpOnly: true,
             secure: req.secure || (BASE_URL.startsWith("https") && NODE_ENV === 'production'),
             sameSite: 'strict',
             maxAge: pageHistoryCookieAge
         });
 
-        await fs.writeFile(NOTEPADS_FILE, JSON.stringify(data));
+        await fs.writeFile(notepadsFile, JSON.stringify(data));
         
         // Create file using sanitized name instead of ID
         const sanitizedName = sanitizeFilename(uniqueName);
-        const filePath = path.join(DATA_DIR, `${sanitizedName}.txt`);
+        const filePath = path.join(userDataDir, `${sanitizedName}.txt`);
         await fs.writeFile(filePath, '');
         
-        indexNotepads(); // update searching index
+        await indexNotepads(spaceId, userDataDir);
         res.json(newNotepad);
     } catch (err) {
         res.status(500).json({ error: 'Error creating new notepad' });
@@ -889,9 +1136,10 @@ app.post('/api/notepads', async (req, res) => {
 // Rename notepad   
 app.put('/api/notepads/:id', async (req, res) => {
     try {
+        const { spaceId, userDataDir, notepadsFile } = await getSpaceContext(req);
         const { id } = req.params;
         const { name } = req.body;
-        const { data, notepad } = await findNotepadById(id);
+        const { data, notepad } = await findNotepadById(id, notepadsFile);
         if (!notepad) {
             return res.status(404).json({ error: 'Notepad not found' });
         }
@@ -901,9 +1149,9 @@ app.put('/api/notepads/:id', async (req, res) => {
         const uniqueName = generateUniqueName(name, otherNotepads);
         
         // Get current file path and prepare new file path
-        const currentFilePath = await getNotepadFilePath(notepad, DATA_DIR);
+        const currentFilePath = await getNotepadFilePath(notepad, userDataDir);
         const sanitizedNewName = sanitizeFilename(uniqueName);
-        let newFilePath = path.join(DATA_DIR, `${sanitizedNewName}.txt`);
+        let newFilePath = path.join(userDataDir, `${sanitizedNewName}.txt`);
         
         // Skip file renaming for default notepad - it should always remain default.txt
         const shouldRenameFile = id !== 'default' && notepad.name !== uniqueName && currentFilePath !== newFilePath;
@@ -920,7 +1168,7 @@ app.put('/api/notepads/:id', async (req, res) => {
                     let foundAvailablePath = false;
                     do {
                         const baseName = sanitizeFilename(`${uniqueName}-${counter}`);
-                        altPath = path.join(DATA_DIR, `${baseName}.txt`);
+                        altPath = path.join(userDataDir, `${baseName}.txt`);
                         counter++;
                         try {
                             await fs.access(altPath);
@@ -951,8 +1199,8 @@ app.put('/api/notepads/:id', async (req, res) => {
         }
         
         notepad.name = uniqueName;
-        await fs.writeFile(NOTEPADS_FILE, JSON.stringify(data));
-        indexNotepads(); // update searching index
+        await fs.writeFile(notepadsFile, JSON.stringify(data));
+        await indexNotepads(spaceId, userDataDir);
         res.json({ ...notepad, nameChanged: uniqueName !== name });
     } catch (err) {
         res.status(500).json({ error: 'Error renaming notepad' });
@@ -962,25 +1210,26 @@ app.put('/api/notepads/:id', async (req, res) => {
 // Get notes for a specific notepad
 app.get('/api/notes/:id', async (req, res) => {
     try {
+        const { userDataDir, notepadsFile, pageHistoryCookieName } = await getSpaceContext(req);
         const { id } = req.params;
         
         // Find the notepad to get its current name
-        const { notepad } = await findNotepadById(id);
+        const { notepad } = await findNotepadById(id, notepadsFile);
         
         let notePath;
         if (notepad) {
             // Use helper to find the correct file path
-            notePath = await getNotepadFilePath(notepad, DATA_DIR);
+            notePath = await getNotepadFilePath(notepad, userDataDir);
         } else {
             // Fallback to ID-based path for backwards compatibility (sanitize id for security)
             const sanitizedId = sanitizeFilename(id);
-            notePath = path.join(DATA_DIR, `${sanitizedId}.txt`);
+            notePath = path.join(userDataDir, `${sanitizedId}.txt`);
         }
         
         const notes = await fs.readFile(notePath, 'utf8').catch(() => '');
         
         // Set loaded notes as the current page in cookies.
-        res.cookie(PAGE_HISTORY_COOKIE, id, {
+        res.cookie(pageHistoryCookieName, id, {
             httpOnly: true,
             secure: req.secure || (BASE_URL.startsWith("https") && NODE_ENV === 'production'),
             sameSite: 'strict',
@@ -996,24 +1245,25 @@ app.get('/api/notes/:id', async (req, res) => {
 // Save notes for a specific notepad
 app.post('/api/notes/:id', async (req, res) => {
     try {
+        const { spaceId, userDataDir, notepadsFile } = await getSpaceContext(req);
         const { id } = req.params;
-        await ensureDataDir();
+        await ensureDataDir(userDataDir);
         
         // Find the notepad to get its current name
-        const { notepad } = await findNotepadById(id);
+        const { notepad } = await findNotepadById(id, notepadsFile);
         
         let notePath;
         if (notepad) {
             // Use helper to find the correct file path
-            notePath = await getNotepadFilePath(notepad, DATA_DIR);
+            notePath = await getNotepadFilePath(notepad, userDataDir);
         } else {
             // Fallback to ID-based path for backwards compatibility (sanitize id for security)
             const sanitizedId = sanitizeFilename(id);
-            notePath = path.join(DATA_DIR, `${sanitizedId}.txt`);
+            notePath = path.join(userDataDir, `${sanitizedId}.txt`);
         }
         
         await fs.writeFile(notePath, req.body.content);
-        indexNotepads(); // update searching index
+        await indexNotepads(spaceId, userDataDir);
         res.json({ success: true });
     } catch (err) {
         res.status(500).json({ error: 'Error saving notes' });
@@ -1023,6 +1273,7 @@ app.post('/api/notes/:id', async (req, res) => {
 // Delete notepad
 app.delete('/api/notepads/:id', async (req, res) => {
     try {
+        const { spaceId, userDataDir, notepadsFile } = await getSpaceContext(req);
         const { id } = req.params;
         console.log(`Attempting to delete notepad with id: ${id}`);
         
@@ -1032,7 +1283,7 @@ app.delete('/api/notepads/:id', async (req, res) => {
             return res.status(400).json({ error: 'Cannot delete default notepad' });
         }
 
-        const { data, notepad } = await findNotepadById(id);
+        const { data, notepad } = await findNotepadById(id, notepadsFile);
         console.log('Current notepads:', data.notepads);
         
         if (!notepad) {
@@ -1049,11 +1300,11 @@ app.delete('/api/notepads/:id', async (req, res) => {
         console.log(`Removed notepad:`, removedNotepad);
         
         // Save updated notepads list
-        await fs.writeFile(NOTEPADS_FILE, JSON.stringify(data, null, 2));
+        await fs.writeFile(notepadsFile, JSON.stringify(data, null, 2));
         console.log('Updated notepads list saved');
 
         // Delete the notepad file using the helper to find correct path
-        const notePath = await getNotepadFilePath(notepadToDelete, DATA_DIR);
+        const notePath = await getNotepadFilePath(notepadToDelete, userDataDir);
         try {
             await fs.access(notePath);
             await fs.unlink(notePath);
@@ -1063,7 +1314,7 @@ app.delete('/api/notepads/:id', async (req, res) => {
             
             // Try to delete ID-based file as fallback (sanitize id for security)
             const sanitizedId = sanitizeFilename(id);
-            const fallbackPath = path.join(DATA_DIR, `${sanitizedId}.txt`);
+            const fallbackPath = path.join(userDataDir, `${sanitizedId}.txt`);
             try {
                 await fs.access(fallbackPath);
                 await fs.unlink(fallbackPath);
@@ -1073,7 +1324,7 @@ app.delete('/api/notepads/:id', async (req, res) => {
             }
         }
 
-        indexNotepads(); // update searching index
+        await indexNotepads(spaceId, userDataDir);
         res.json({ success: true, message: 'Notepad deleted successfully' });
     } catch (err) {
         console.error('Error in delete notepad endpoint:', err);
@@ -1090,23 +1341,29 @@ app.get('/health', (req, res) => {
 // Search
 app.get('/api/search', (req, res) => {
     const query = req.query.query || '';
-    const results = searchNotepads(query);
+    const authUser = req.authUser || getDefaultAuthContext();
+    const userDataDir = getUserDataDir(authUser.spaceId);
     
-    // set up for pagination
-    const page = parseInt(req.query.page) || 1;
-    const pageSize = results.length; // defaults to all results for now
-    const paginatedResults = results.slice((page - 1) * pageSize, page * pageSize);
-    res.json({
-        results: paginatedResults,
-        totalPages: Math.ceil(results.length / pageSize),
-        currentPage: page
+    searchNotepads(authUser.spaceId, userDataDir, query).then(results => {
+        // set up for pagination
+        const page = parseInt(req.query.page) || 1;
+        const pageSize = results.length; // defaults to all results for now
+        const paginatedResults = results.slice((page - 1) * pageSize, page * pageSize);
+        res.json({
+            results: paginatedResults,
+            totalPages: Math.ceil(results.length / pageSize),
+            currentPage: page
+        });
+    }).catch(error => {
+        console.error('Search failed:', error);
+        res.status(500).json({ error: 'Search failed' });
     });
 });
 
 // Helper function to find a notepad by ID
-async function findNotepadById(id) {
+async function findNotepadById(id, notepadsFile) {
     try {
-        const data = JSON.parse(await fs.readFile(NOTEPADS_FILE, 'utf8'));
+        const data = JSON.parse(await fs.readFile(notepadsFile, 'utf8'));
         const notepad = data.notepads.find(n => n.id === id);
         return { data, notepad };
     } catch (err) {

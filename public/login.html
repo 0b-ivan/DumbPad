@@ -44,6 +44,9 @@
                 <h1 id="site-title">DumbPad</h1>
                 <h2 id="pin-description">Enter PIN</h2>
             </div>
+            <div id="username-container" class="username-container" style="display: none; margin-bottom: 0.75rem;">
+                <input id="username-input" type="text" autocomplete="username" placeholder="Username" />
+            </div>
             <div id="pin-container" class="pin-container">
                 <!-- PIN inputs will be added dynamically -->
             </div>
@@ -55,9 +58,12 @@
             const pinContainer = document.getElementById('pin-container');
             const pinError = document.getElementById('pin-error');
             const themeToggle = document.getElementById('theme-toggle');
+            const usernameContainer = document.getElementById('username-container');
+            const usernameInput = document.getElementById('username-input');
             let currentTheme = JSON.parse(localStorage.getItem('dumbpad_theme'));
             let pinDigits = [];
             let pinLength = 4;
+            let usernameRequired = false;
 
             // Create PIN input boxes
             function createPinInputs(length) {
@@ -104,7 +110,7 @@
                         if (pin.length === pinLength) {
                             // Add a small delay to show the last digit being filled
                             setTimeout(() => {
-                                verifyPin(pin);
+                                verifyPin(pin, usernameInput.value.trim());
                             }, 150);
                         }
                     }
@@ -139,7 +145,7 @@
             const submitPin = () => {
                 const pin = Array.from(pinDigits).map(digit => digit.value).join('');
                 if (pin.length === pinLength) {
-                    verifyPin(pin);
+                    verifyPin(pin, usernameInput.value.trim());
                 }
             };
 
@@ -162,6 +168,10 @@
                         digit.classList.remove('disabled');
                     }
                 });
+
+                if (usernameRequired) {
+                    usernameInput.disabled = disabled;
+                }
             };
 
             // Validate redirect URL for security
@@ -241,11 +251,25 @@
             const checkPinRequired = async () => {
                 try {
                     const response = await fetch(`/api/pin-required`);
-                    const { required, length } = await response.json();
+                    const { required, length, usernameRequired: needsUsername } = await response.json();
                     if (required) {
                         pinLength = length;
+                        usernameRequired = !!needsUsername;
+                        if (usernameRequired) {
+                            usernameContainer.style.display = 'block';
+                            usernameInput.focus();
+                        }
                         createPinInputs(length);
-                        pinDigits[0].focus();
+                        if (!usernameRequired) {
+                            pinDigits[0].focus();
+                        } else {
+                            usernameInput.addEventListener('keydown', (e) => {
+                                if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    pinDigits[0].focus();
+                                }
+                            });
+                        }
                     } else {
                         window.location.href = getRedirectUrl();
                     }
@@ -255,14 +279,21 @@
             };
 
             // Verify PIN
-            const verifyPin = async (pin) => {
+            const verifyPin = async (pin, username) => {
                 try {
+                    if (usernameRequired && !username) {
+                        pinError.textContent = 'Username is required.';
+                        clearPinInputs();
+                        usernameInput.focus();
+                        return;
+                    }
+
                     const response = await fetch(`/api/verify-pin`, {
                         method: 'POST',
                         headers: {
                             'Content-Type': 'application/json',
                         },
-                        body: JSON.stringify({ pin }),
+                        body: JSON.stringify({ pin, username }),
                         credentials: 'same-origin'
                     });
 
